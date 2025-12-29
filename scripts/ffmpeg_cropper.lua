@@ -39,7 +39,7 @@ function convert()
 
     -- 1. Generate Unique Output Filename
     local name = filename:match("(.+)%.[^%.]+$") or filename
-    local ext = filename:match("%.([^%.]+)$") or "mkv"
+    local ext = "mp4" 
     local unique_name = string.format("%s_%d.%s", name, os.time(), ext)
     local output_file = utils.join_path(desktop_path, unique_name)
 
@@ -47,7 +47,7 @@ function convert()
     local clean_input = input_path:gsub("/", "\\")
     local clean_output = output_file:gsub("/", "\\")
 
-    -- 3. Build FFmpeg Arguments (THE FIX)
+    -- 3. Build FFmpeg Arguments
     local pre_input_args = ""
     local post_input_args = ""
     
@@ -70,11 +70,37 @@ function convert()
         end
     end
 
+    -- Identify Selected Tracks (Video & Audio)
+    local track_list = mp.get_property_native("track-list")
+    local map_args = ""
+    local video_found = false
+    
+    -- Find selected video
+    for _, track in ipairs(track_list) do
+        if track.type == "video" and track.selected then
+            map_args = map_args .. " -map 0:" .. track["ff-index"]
+            video_found = true
+            break
+        end
+    end
+    
+    if not video_found then
+        map_args = map_args .. " -map 0:v:0"
+    end
+
+    -- Find selected audio
+    for _, track in ipairs(track_list) do
+        if track.type == "audio" and track.selected then
+            map_args = map_args .. " -map 0:" .. track["ff-index"]
+            break
+        end
+    end
+
     -- Encoding Options
-    local opts = " -c:v av1_nvenc -preset p7 -tune hq -multipass fullres -rc constqp -cq 25 -pix_fmt p010le -c:a copy"
+    -- [CHANGE] Increased audio bitrate to 320k for high quality
+    local opts = map_args .. " -c:v av1_nvenc -preset p7 -tune hq -multipass fullres -rc constqp -cq 25 -pix_fmt p010le -c:a aac -b:a 320k"
 
     -- 4. GENERATE BATCH FILE
-    -- Note: We now inject 'pre_input_args' BEFORE the input file logic
     local batch_content = string.format([[
 @echo off
 title FFmpeg Processing
