@@ -63,7 +63,14 @@ function create_batch(codec_opts, suffix)
         name = filename:match("(.+)%.[^%.]+$") or filename
     end
     local ext = "mp4"
-    local unique_name = string.format("%s_%s_%d.%s", name, suffix, os.time(), ext)
+    local tc_prefix = ""
+    if start_timestamp and start_timestamp > 0 then
+        local h = math.floor(start_timestamp / 3600)
+        local m = math.floor((start_timestamp % 3600) / 60)
+        local s = math.floor(start_timestamp % 60)
+        tc_prefix = string.format("%02d-%02d-%02d ", h, m, s)
+    end
+    local unique_name = string.format("%s%s_%s_%d.%s", tc_prefix, name, suffix, os.time(), ext)
     local output_file = utils.join_path(desktop_path, unique_name)
 
     -- Prepare Windows Paths
@@ -129,6 +136,7 @@ function create_batch(codec_opts, suffix)
 -- BATCH CONTENT
 local batch_content = string.format([[
     @echo off
+    chcp 65001 >nul
     title FFmpeg Processing (%s)
     echo.
     echo Input:  "%s"
@@ -136,10 +144,10 @@ local batch_content = string.format([[
     echo.
     echo Waiting 1 second...
     timeout /t 1 >nul
-    
+
     echo Starting Conversion...
     ffmpeg -y -hide_banner -stats %s -i "%s" %s %s "%s"
-    
+
     if %%errorlevel%% neq 0 (
         echo.
         echo ERROR: Conversion failed!
@@ -155,17 +163,19 @@ local batch_content = string.format([[
     -- Write and Run
     local rand_id = math.random(1000, 9999)
     local temp_bat = os.getenv("TEMP") .. "\\mpv_job_" .. suffix .. "_" .. os.time() .. "_" .. rand_id .. ".bat"
-    
-    local file = io.open(temp_bat, "w")
+
+    local file = io.open(temp_bat, "wb")
     if not file then
         mp.osd_message("Error: Could not write temp batch file", 3)
         return
     end
-    file:write(batch_content)
+    file:write(string.char(0xEF, 0xBB, 0xBF))
+    file:write(batch_content:gsub("\n", "\r\n"))
     file:close()
 
     mp.osd_message("Job Started (" .. suffix .. "): " .. unique_name, 3)
-    
+    custom_title = nil
+
     mp.command_native({
         name = "subprocess",
         args = {"cmd", "/c", "start", "", temp_bat},
@@ -204,7 +214,14 @@ function convert_mp3()
     else
         name = filename:match("(.+)%.[^%.]+$") or filename
     end
-    local unique_name = string.format("%s_MP3_%d.mp3", name, os.time())
+    local tc_prefix = ""
+    if start_timestamp and start_timestamp > 0 then
+        local h = math.floor(start_timestamp / 3600)
+        local m = math.floor((start_timestamp % 3600) / 60)
+        local s = math.floor(start_timestamp % 60)
+        tc_prefix = string.format("%02d-%02d-%02d ", h, m, s)
+    end
+    local unique_name = string.format("%s%s_MP3_%d.mp3", tc_prefix, name, os.time())
     local output_file = utils.join_path(desktop_path, unique_name)
 
     local clean_input = input_path:gsub("/", "\\")
@@ -248,6 +265,7 @@ function convert_mp3()
 
     local batch_content = string.format([[
 @echo off
+chcp 65001 >nul
 title FFmpeg Processing (MP3)
 echo.
 echo Input:  "%s"
@@ -274,15 +292,17 @@ del "%%~f0" & exit
     local rand_id = math.random(1000, 9999)
     local temp_bat = os.getenv("TEMP") .. "\\mpv_job_MP3_" .. os.time() .. "_" .. rand_id .. ".bat"
 
-    local file = io.open(temp_bat, "w")
+    local file = io.open(temp_bat, "wb")
     if not file then
         mp.osd_message("Error: Could not write temp batch file", 3)
         return
     end
-    file:write(batch_content)
+    file:write(string.char(0xEF, 0xBB, 0xBF))
+    file:write(batch_content:gsub("\n", "\r\n"))
     file:close()
 
     mp.osd_message("Job Started (MP3): " .. unique_name, 3)
+    custom_title = nil
 
     mp.command_native({
         name = "subprocess",
@@ -386,7 +406,8 @@ del "%%~f0" & exit
     file:close()
 
     mp.osd_message("Launching Terminal...", 2)
-    
+    custom_title = nil
+
     mp.command_native({
         name = "subprocess",
         args = {"cmd", "/c", "start", "", temp_bat},
