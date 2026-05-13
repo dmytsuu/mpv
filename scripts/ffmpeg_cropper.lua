@@ -189,6 +189,108 @@ function convert_tiktok()
     create_batch(opts, "TikTok")
 end
 
+function convert_mp3()
+    local input_path = mp.get_property("path")
+    local filename = mp.get_property("filename")
+
+    if not input_path then
+        mp.osd_message("No file loaded", 2)
+        return
+    end
+
+    local name
+    if custom_title and custom_title ~= "" then
+        name = custom_title
+    else
+        name = filename:match("(.+)%.[^%.]+$") or filename
+    end
+    local unique_name = string.format("%s_MP3_%d.mp3", name, os.time())
+    local output_file = utils.join_path(desktop_path, unique_name)
+
+    local clean_input = input_path:gsub("/", "\\")
+    local clean_output = output_file:gsub("/", "\\")
+
+    local pre_input_args = ""
+    local post_input_args = ""
+
+    if start_timestamp then
+        pre_input_args = pre_input_args .. " -ss " .. string.format("%.3f", start_timestamp)
+    end
+
+    if end_timestamp then
+        local duration = nil
+        if start_timestamp and end_timestamp > start_timestamp then
+            duration = end_timestamp - start_timestamp
+        elseif not start_timestamp then
+            duration = end_timestamp
+        end
+        if duration then
+            post_input_args = post_input_args .. " -t " .. string.format("%.3f", duration)
+        end
+    end
+
+    local selected_audio_map = "0:a:0"
+    local tracks_count = mp.get_property_number("track-list/count", 0)
+    local a_idx = 0
+    for i = 0, tracks_count - 1 do
+        local track_type = mp.get_property(string.format("track-list/%d/type", i))
+        if track_type == "audio" then
+            local selected = mp.get_property(string.format("track-list/%d/selected", i))
+            if selected == "yes" then
+                selected_audio_map = "0:a:" .. a_idx
+                break
+            end
+            a_idx = a_idx + 1
+        end
+    end
+
+    local codec_opts = string.format("-vn -map %s -c:a libmp3lame -b:a 320k", selected_audio_map)
+
+    local batch_content = string.format([[
+@echo off
+title FFmpeg Processing (MP3)
+echo.
+echo Input:  "%s"
+echo Output: "%s"
+echo.
+echo Waiting 1 second...
+timeout /t 1 >nul
+
+echo Starting Conversion...
+ffmpeg -y -hide_banner -stats %s -i "%s" %s %s "%s"
+
+if %%errorlevel%% neq 0 (
+    echo.
+    echo ERROR: Conversion failed!
+    pause
+) else (
+    echo.
+    echo SUCCESS: Saved as "%s"
+    timeout /t 5
+)
+del "%%~f0" & exit
+]], clean_input, clean_output, pre_input_args, clean_input, post_input_args, codec_opts, clean_output, unique_name)
+
+    local rand_id = math.random(1000, 9999)
+    local temp_bat = os.getenv("TEMP") .. "\\mpv_job_MP3_" .. os.time() .. "_" .. rand_id .. ".bat"
+
+    local file = io.open(temp_bat, "w")
+    if not file then
+        mp.osd_message("Error: Could not write temp batch file", 3)
+        return
+    end
+    file:write(batch_content)
+    file:close()
+
+    mp.osd_message("Job Started (MP3): " .. unique_name, 3)
+
+    mp.command_native({
+        name = "subprocess",
+        args = {"cmd", "/c", "start", "", temp_bat},
+        detach = true
+    })
+end
+
 -- Register messages
 mp.register_script_message("crop-set-start", set_start)
 mp.register_script_message("crop-set-end", set_end)
@@ -196,6 +298,7 @@ mp.register_script_message("crop-set-title", set_title)
 mp.register_script_message("crop-convert", convert_original)
 mp.register_script_message("crop-convert-hd", convert_hd)
 mp.register_script_message("crop-convert-tiktok", convert_tiktok)
+mp.register_script_message("crop-convert-mp3", convert_mp3)
 
 -- === NEW FUNCTION: WEB VOD DOWNLOAD (720p YOUTUBE/TWITCH) ===
 function download_web_720p()
