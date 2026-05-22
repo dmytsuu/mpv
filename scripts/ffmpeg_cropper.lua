@@ -70,7 +70,12 @@ function create_batch(codec_opts, suffix)
         local s = math.floor(start_timestamp % 60)
         tc_prefix = string.format("%02d-%02d-%02d ", h, m, s)
     end
-    local unique_name = string.format("%s%s_%s_%d.%s", tc_prefix, name, suffix, os.time(), ext)
+    local unique_name
+    if custom_title and custom_title ~= "" then
+        unique_name = string.format("%s%s.%s", tc_prefix, name, ext)
+    else
+        unique_name = string.format("%s%s_%s_%d.%s", tc_prefix, name, suffix, os.time(), ext)
+    end
     local output_file = utils.join_path(desktop_path, unique_name)
 
     -- Prepare Windows Paths
