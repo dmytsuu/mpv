@@ -140,30 +140,30 @@ function create_batch(codec_opts, suffix)
 
 -- BATCH CONTENT
 local batch_content = string.format([[
-    @echo off
-    chcp 65001 >nul
-    title FFmpeg Processing (%s)
-    echo.
-    echo Input:  "%s"
-    echo Output: "%s"
-    echo.
-    echo Waiting 1 second...
-    timeout /t 1 >nul
+@echo off
+chcp 65001 >nul
+title FFmpeg Processing (%s)
+echo.
+echo Input:  "%s"
+echo Output: "%s"
+echo.
+echo Waiting 1 second...
+timeout /t 1 >nul
 
-    echo Starting Conversion...
-    ffmpeg -y -hide_banner -stats %s -i "%s" %s %s "%s"
+echo Starting Conversion...
+ffmpeg -y -hide_banner -stats %s -i "%s" %s %s "%s"
 
-    if %%errorlevel%% neq 0 (
-        echo.
-        echo ERROR: Conversion failed!
-        pause
-    ) else (
-        echo.
-        echo SUCCESS: Saved as "%s"
-        timeout /t 5
-    )
-    del "%%~f0" & exit
-    ]], suffix, clean_input, clean_output, pre_input_args, clean_input, post_input_args, final_opts, clean_output, unique_name)
+if %%errorlevel%% neq 0 (
+    echo.
+    echo ERROR: Conversion failed!
+    pause
+) else (
+    echo.
+    echo SUCCESS: Saved as "%s"
+    timeout /t 5
+)
+del "%%~f0" & exit
+]], suffix, clean_input, clean_output, pre_input_args, clean_input, post_input_args, final_opts, clean_output, unique_name)
 
     -- Write and Run
     local rand_id = math.random(1000, 9999)
@@ -174,7 +174,7 @@ local batch_content = string.format([[
         mp.osd_message("Error: Could not write temp batch file", 3)
         return
     end
-    file:write(string.char(0xEF, 0xBB, 0xBF))
+    file:write(string.char(0xEF, 0xBB, 0xBF) .. "\r\n")
     file:write(batch_content:gsub("\n", "\r\n"))
     file:close()
 
@@ -302,7 +302,7 @@ del "%%~f0" & exit
         mp.osd_message("Error: Could not write temp batch file", 3)
         return
     end
-    file:write(string.char(0xEF, 0xBB, 0xBF))
+    file:write(string.char(0xEF, 0xBB, 0xBF) .. "\r\n")
     file:write(batch_content:gsub("\n", "\r\n"))
     file:close()
 
@@ -406,7 +406,7 @@ del "%%~f0" & exit
         mp.osd_message("Error: Write permission denied", 3)
         return
     end
-    file:write(string.char(0xEF, 0xBB, 0xBF))  -- UTF-8 BOM: cmd.exe reads file as UTF-8
+    file:write(string.char(0xEF, 0xBB, 0xBF) .. "\r\n")
     file:write(batch_content:gsub("\n", "\r\n"))
     file:close()
 
