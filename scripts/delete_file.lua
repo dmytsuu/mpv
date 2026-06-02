@@ -1,43 +1,54 @@
 -- scripts/delete_file.lua
 local utils = require 'mp.utils'
 
+local platform = mp.get_property("platform") or ""
+local is_windows = platform == "windows"
+
 function delete_current_file()
     local path = mp.get_property("path")
-    
-    if not path then 
+
+    if not path then
         mp.osd_message("No file loaded", 2)
-        return 
+        return
     end
 
-    -- Handle absolute paths / standardizing separators
-    if not (path:match("^/") or path:match("^%a:")) then
-        path = utils.join_path(mp.get_property("working-directory"), path)
+    if is_windows then
+        if not (path:match("^/") or path:match("^%a:")) then
+            path = utils.join_path(mp.get_property("working-directory"), path)
+        end
+        path = path:gsub("/", "\\")
+
+        -- Single quotes doubled for PowerShell string escaping
+        local escaped_path = path:gsub("'", "''")
+        local ps_command =
+            "Start-Sleep -Milliseconds 500; " ..
+            "Add-Type -AssemblyName Microsoft.VisualBasic; " ..
+            "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('" .. escaped_path .. "', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+
+        mp.command_native({
+            name = "subprocess",
+            args = {"powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_command},
+            detach = true
+        })
+
+    else
+        -- macOS: send to Trash via Finder (requires Automation permission on first use)
+        if not path:match("^/") then
+            path = utils.join_path(mp.get_property("working-directory"), path)
+        end
+
+        local escaped_path = path:gsub('"', '\\"')
+        mp.command_native({
+            name = "subprocess",
+            args = {
+                "osascript",
+                "-e", "delay 0.5",
+                "-e", 'tell application "Finder" to delete POSIX file "' .. escaped_path .. '"'
+            },
+            detach = true
+        })
     end
-    path = path:gsub("/", "\\")
-    
-    -- ESCAPE SINGLE QUOTES: Crucial for files like "Don't Look Up.mkv"
-    -- In PowerShell, a single quote is escaped by doubling it (' -> '')
-    local escaped_path = path:gsub("'", "''")
 
-    -- === POWERSHELL COMMAND ===
-    -- 1. Wait 0.5 seconds (gives mpv time to stop and release the file lock)
-    -- 2. Send to Recycle Bin using VisualBasic (safest method)
-    local ps_command = string.format(
-        "Start-Sleep -Milliseconds 500; " ..
-        "Add-Type -AssemblyName Microsoft.VisualBasic; " ..
-        "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('%s', 'OnlyErrorDialogs', 'SendToRecycleBin')",
-        escaped_path
-    )
-
-    -- === DETACHED EXECUTION ===
-    -- 'detach = true' ensures this command finishes even if mpv closes immediately
-    mp.command_native({
-        name = "subprocess",
-        args = {"powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_command},
-        detach = true
-    })
-
-    -- Stop playback immediately
     mp.osd_message("♻ Recycled", 2)
     mp.command("stop")
 end
