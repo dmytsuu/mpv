@@ -22,6 +22,194 @@ local start_timestamp = nil
 local end_timestamp = nil
 local custom_title = nil
 
+-- === METADATA SYSTEM ===
+local meta_config_path = utils.join_path(home, "AppData/Roaming/mpv/script-opts/cropper_meta.json")
+local predefined_tags = {"clip", "highlight", "music", "tutorial", "gameplay", "funny", "action", "review"}
+local meta_state = { tags = {}, comment = "" }
+
+local tag_osd = nil
+local tag_menu_active = false
+local tag_menu_cursor = 1
+local tag_menu_callback = nil
+
+function load_meta_config()
+    local f = io.open(meta_config_path, "r")
+    if not f then return end
+    local content = f:read("*all")
+    f:close()
+    if not content or content == "" then return end
+    local data = utils.parse_json(content)
+    if data and data.tags and type(data.tags) == "table" then
+        predefined_tags = data.tags
+    end
+end
+
+function save_meta_config()
+    local data = utils.format_json({ tags = predefined_tags })
+    if not data then return end
+    local f = io.open(meta_config_path, "w")
+    if not f then return end
+    f:write(data)
+    f:close()
+end
+
+local function close_tag_menu()
+    tag_menu_active = false
+    mp.remove_key_binding("tmenu_up")
+    mp.remove_key_binding("tmenu_down")
+    mp.remove_key_binding("tmenu_toggle")
+    mp.remove_key_binding("tmenu_comment")
+    mp.remove_key_binding("tmenu_add")
+    mp.remove_key_binding("tmenu_del")
+    mp.remove_key_binding("tmenu_clear")
+    mp.remove_key_binding("tmenu_enter")
+    mp.remove_key_binding("tmenu_esc")
+    if tag_osd then
+        tag_osd.data = ""
+        tag_osd:update()
+    end
+end
+
+local function render_tag_menu()
+    if not tag_osd then
+        tag_osd = mp.create_osd_overlay("ass-events")
+    end
+    if not tag_menu_active then
+        tag_osd.data = ""
+        tag_osd:update()
+        return
+    end
+    local b = "{\\an7\\pos(15,15)\\fs13\\bord1\\shad0}"
+    b = b .. "{\\c&H00DDFF&\\b1}METADATA EDITOR{\\b0\\c&HFFFFFF&}\\N"
+    b = b .. "{\\c&H444444&}────────────────────{\\c&HFFFFFF&}\\N\\N"
+    b = b .. "{\\c&HFFCC44&\\b1}TAGS:{\\b0\\c&HFFFFFF&}\\N"
+    if #predefined_tags == 0 then
+        b = b .. "  {\\c&H888888&\\i1}(empty - press a to add){\\i0\\c&HFFFFFF&}\\N"
+    else
+        for i, tag in ipairs(predefined_tags) do
+            local is_cur = (i == tag_menu_cursor)
+            local is_sel = meta_state.tags[tag] == true
+            local c_arr = is_cur and "{\\c&H00FF88&}" or "{\\c&H333333&}"
+            local c_chk = is_sel and "{\\c&H44FF44&}" or "{\\c&H666666&}"
+            local c_tag = is_cur and "{\\c&H00FF88&}" or (is_sel and "{\\c&HBBFFBB&}" or "{\\c&HDDDDDD&}")
+            b = b .. c_arr .. (is_cur and "> " or "  ")
+            b = b .. c_chk .. (is_sel and "[x] " or "[ ] ")
+            b = b .. c_tag .. tag .. "{\\c&HFFFFFF&}\\N"
+        end
+    end
+    local cmt = meta_state.comment ~= ""
+        and ("{\\c&HCCCCCC&}" .. meta_state.comment)
+        or "{\\c&H888888&\\i1}(empty){\\i0}"
+    b = b .. "\\N{\\c&HFFCC44&\\b1}COMMENT:{\\b0} " .. cmt .. "{\\c&HFFFFFF&}\\N"
+    b = b .. "\\N{\\c&H444444&}────────────────────{\\c&HFFFFFF&}\\N"
+    b = b .. "{\\fs11\\c&H888888&\\i1}UP/DN nav  SPC toggle  c comment  a add  d del  x clear  ENTER convert HD  ESC cancel{\\i0}"
+    tag_osd.data = b
+    tag_osd:update()
+end
+
+local function open_tag_menu(on_done)
+    tag_menu_active = true
+    if #predefined_tags > 0 then
+        tag_menu_cursor = math.max(1, math.min(tag_menu_cursor, #predefined_tags))
+    else
+        tag_menu_cursor = 1
+    end
+    tag_menu_callback = on_done
+
+    mp.add_forced_key_binding("UP", "tmenu_up", function()
+        if #predefined_tags > 0 then
+            tag_menu_cursor = tag_menu_cursor > 1 and tag_menu_cursor - 1 or #predefined_tags
+        end
+        render_tag_menu()
+    end)
+    mp.add_forced_key_binding("DOWN", "tmenu_down", function()
+        if #predefined_tags > 0 then
+            tag_menu_cursor = tag_menu_cursor < #predefined_tags and tag_menu_cursor + 1 or 1
+        end
+        render_tag_menu()
+    end)
+    mp.add_forced_key_binding("SPACE", "tmenu_toggle", function()
+        local tag = predefined_tags[tag_menu_cursor]
+        if tag then
+            if meta_state.tags[tag] then meta_state.tags[tag] = nil
+            else meta_state.tags[tag] = true end
+        end
+        render_tag_menu()
+    end)
+    mp.add_forced_key_binding("c", "tmenu_comment", function()
+        local cb = tag_menu_callback
+        close_tag_menu()
+        input.get({
+            prompt = "Comment:",
+            default_text = meta_state.comment,
+            submit = function(text)
+                meta_state.comment = text or ""
+                open_tag_menu(cb)
+            end,
+            cancel = function() open_tag_menu(cb) end,
+        })
+    end)
+    mp.add_forced_key_binding("a", "tmenu_add", function()
+        local cb = tag_menu_callback
+        close_tag_menu()
+        input.get({
+            prompt = "New tag:",
+            submit = function(text)
+                if text and text ~= "" then
+                    local nt = text:lower()
+                        :gsub("[^%w%-%_]", "_")
+                        :gsub("_+", "_")
+                        :gsub("^_+", "")
+                        :gsub("_+$", "")
+                    local exists = false
+                    for _, t in ipairs(predefined_tags) do
+                        if t == nt then exists = true; break end
+                    end
+                    if not exists and nt ~= "" then
+                        table.insert(predefined_tags, nt)
+                        tag_menu_cursor = #predefined_tags
+                        save_meta_config()
+                    end
+                end
+                open_tag_menu(cb)
+            end,
+            cancel = function() open_tag_menu(cb) end,
+        })
+    end)
+    mp.add_forced_key_binding("d", "tmenu_del", function()
+        if #predefined_tags == 0 then return end
+        local tag = predefined_tags[tag_menu_cursor]
+        if tag then
+            meta_state.tags[tag] = nil
+            table.remove(predefined_tags, tag_menu_cursor)
+            local n = #predefined_tags
+            tag_menu_cursor = n == 0 and 1 or math.max(1, math.min(tag_menu_cursor, n))
+            save_meta_config()
+        end
+        render_tag_menu()
+    end)
+    mp.add_forced_key_binding("x", "tmenu_clear", function()
+        meta_state.tags = {}
+        meta_state.comment = ""
+        render_tag_menu()
+    end)
+    mp.add_forced_key_binding("ENTER", "tmenu_enter", function()
+        local cb = tag_menu_callback
+        close_tag_menu()
+        if cb then cb() end
+    end)
+    mp.add_forced_key_binding("ESC", "tmenu_esc", function()
+        close_tag_menu()
+    end)
+    render_tag_menu()
+end
+
+function edit_metadata()
+    open_tag_menu(convert_hd)
+end
+
+-- =============================================
+
 function set_start()
     start_timestamp = mp.get_property_number("time-pos")
     if start_timestamp then
@@ -66,26 +254,26 @@ function create_job(win_cfg, mac_cfg)
         return
     end
 
-    local name
+    local base_name
     if custom_title and custom_title ~= "" then
-        name = custom_title
+        base_name = custom_title
     else
-        name = filename:match("(.+)%.[^%.]+$") or filename
+        base_name = filename:match("(.+)%.[^%.]+$") or filename
     end
 
     local ext = "mp4"
-    local tc_prefix = ""
-    if start_timestamp and start_timestamp > 0 then
-        local h = math.floor(start_timestamp / 3600)
-        local m = math.floor((start_timestamp % 3600) / 60)
-        local s = math.floor(start_timestamp % 60)
-        tc_prefix = string.format("%02d-%02d-%02d ", h, m, s)
+    local tag_list = {}
+    for tag, v in pairs(meta_state.tags) do
+        if v then table.insert(tag_list, tag) end
     end
+    table.sort(tag_list)
+    local name = #tag_list > 0 and table.concat(tag_list, ", ") or base_name
+    local has_fixed = (custom_title and custom_title ~= "") or #tag_list > 0
     local unique_name
-    if custom_title and custom_title ~= "" then
-        unique_name = string.format("%s%s.%s", tc_prefix, name, ext)
+    if has_fixed then
+        unique_name = string.format("%s.%s", name, ext)
     else
-        unique_name = string.format("%s%s_%s_%d.%s", tc_prefix, name, suffix, os.time(), ext)
+        unique_name = string.format("%s_%s_%d.%s", name, suffix, os.time(), ext)
     end
     local output_file = utils.join_path(desktop_path, unique_name)
 
@@ -110,7 +298,7 @@ function create_job(win_cfg, mac_cfg)
     local current_lavfi = mp.get_property("lavfi-complex", "")
     local is_mixing = current_lavfi:find("amix") ~= nil
 
-    local selected_audio_map = "0:a:0"
+    local selected_audio_map = nil
     if not is_mixing then
         local tracks_count = mp.get_property_number("track-list/count", 0)
         local a_idx = 0
@@ -139,8 +327,10 @@ function create_job(win_cfg, mac_cfg)
         if is_mixing then
             filter_arg = ' -filter_complex "[0:a:0][0:a:1]amix=inputs=2[a]"'
             map_arg    = ' -map 0:v:0 -map "[a]"'
-        else
+        elseif selected_audio_map then
             map_arg = string.format(" -map 0:v:0 -map %s", selected_audio_map)
+        else
+            map_arg = " -map 0:v:0 -an"
         end
 
         local post_all = post_input_args .. filter_arg .. map_arg .. " " .. codec_opts
@@ -190,8 +380,10 @@ function create_job(win_cfg, mac_cfg)
         if is_mixing then
             filter_arg = "-filter_complex '[0:a:0][0:a:1]amix=inputs=2[a]'"
             map_arg    = "-map 0:v:0 -map '[a]'"
-        else
+        elseif selected_audio_map then
             map_arg = string.format("-map 0:v:0 -map %s", selected_audio_map)
+        else
+            map_arg = "-map 0:v:0 -an"
         end
 
         local sh =
@@ -279,25 +471,24 @@ function convert_mp3()
         return
     end
 
-    local name
+    local base_name
     if custom_title and custom_title ~= "" then
-        name = custom_title
+        base_name = custom_title
     else
-        name = filename:match("(.+)%.[^%.]+$") or filename
+        base_name = filename:match("(.+)%.[^%.]+$") or filename
     end
-
-    local tc_prefix = ""
-    if start_timestamp and start_timestamp > 0 then
-        local h = math.floor(start_timestamp / 3600)
-        local m = math.floor((start_timestamp % 3600) / 60)
-        local s = math.floor(start_timestamp % 60)
-        tc_prefix = string.format("%02d-%02d-%02d ", h, m, s)
+    local tag_list = {}
+    for tag, v in pairs(meta_state.tags) do
+        if v then table.insert(tag_list, tag) end
     end
+    table.sort(tag_list)
+    local name = #tag_list > 0 and table.concat(tag_list, ", ") or base_name
+    local has_fixed = (custom_title and custom_title ~= "") or #tag_list > 0
     local unique_name
-    if custom_title and custom_title ~= "" then
-        unique_name = string.format("%s%s.mp3", tc_prefix, name)
+    if has_fixed then
+        unique_name = string.format("%s.mp3", name)
     else
-        unique_name = string.format("%s%s_MP3_%d.mp3", tc_prefix, name, os.time())
+        unique_name = string.format("%s_MP3_%d.mp3", name, os.time())
     end
     local output_file = utils.join_path(desktop_path, unique_name)
 
@@ -319,7 +510,7 @@ function convert_mp3()
         end
     end
 
-    local selected_audio_map = "0:a:0"
+    local selected_audio_map = nil
     local tracks_count = mp.get_property_number("track-list/count", 0)
     local a_idx = 0
     for i = 0, tracks_count - 1 do
@@ -333,9 +524,13 @@ function convert_mp3()
         end
     end
 
+    if not selected_audio_map then
+        mp.osd_message("MP3 export: no audio track", 3)
+        return
+    end
+
     local codec_opts = string.format("-vn -map %s -c:a libmp3lame -b:a 320k", selected_audio_map)
     local rand_id = math.random(1000, 9999)
-
     mp.osd_message("Job Started (MP3): " .. unique_name, 3)
     custom_title = nil
 
@@ -425,6 +620,7 @@ mp.register_script_message("crop-convert", convert_original)
 mp.register_script_message("crop-convert-hd", convert_hd)
 mp.register_script_message("crop-convert-tiktok", convert_tiktok)
 mp.register_script_message("crop-convert-mp3", convert_mp3)
+mp.register_script_message("crop-meta-edit", edit_metadata)
 
 -- === WEB VOD DOWNLOAD ===
 function download_web_720p()
@@ -457,20 +653,11 @@ function download_web_720p()
         title = mp.get_property("media-title") or "web_clip"
         title = title:gsub('[\\/:*?"<>|&]', '_')
     end
-
-    local tc_prefix = ""
-    if t_start > 0 then
-        local h = math.floor(t_start / 3600)
-        local m = math.floor((t_start % 3600) / 60)
-        local s = math.floor(t_start % 60)
-        tc_prefix = string.format("%02d-%02d-%02d ", h, m, s)
-    end
-
     local filename
     if custom_title and custom_title ~= "" then
-        filename = string.format("%s%s.mp4", tc_prefix, title)
+        filename = string.format("%s.mp4", title)
     else
-        filename = string.format("%s%s_clip_%d.mp4", tc_prefix, title, os.time())
+        filename = string.format("%s_clip_%d.mp4", title, os.time())
     end
     local output_file = utils.join_path(desktop_path, filename)
     local rand_id = math.random(1000, 9999)
@@ -557,3 +744,6 @@ function download_web_720p()
 end
 
 mp.register_script_message("download-yt", download_web_720p)
+
+-- Load predefined tags from config on startup
+load_meta_config()
