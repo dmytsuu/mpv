@@ -12,13 +12,13 @@ function on_file_loaded()
     current_chapters = mp.get_property_native("chapter-list", {})
 end
 
-function add_chapter()
-    local time_pos = mp.get_property_number("time-pos")
+function add_chapter(time_arg, title_arg)
+    local time_pos = tonumber(time_arg) or mp.get_property_number("time-pos")
     if not time_pos then return end
 
     table.insert(current_chapters, {
         time = time_pos,
-        title = "Mark " .. (#current_chapters + 1)
+        title = title_arg or ("Mark " .. (#current_chapters + 1))
     })
     
     table.sort(current_chapters, function(a, b) return a.time < b.time end)

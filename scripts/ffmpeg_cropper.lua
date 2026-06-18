@@ -21,6 +21,7 @@ end
 local start_timestamp = nil
 local end_timestamp = nil
 local custom_title = nil
+local clips = {} -- committed multi-clip segments: { {s=start, e=end}, ... }
 
 -- === METADATA SYSTEM ===
 local meta_config_path = utils.join_path(home, "AppData/Roaming/mpv/script-opts/cropper_meta.json")
@@ -224,6 +225,56 @@ function set_end()
     end
 end
 
+function add_clip()
+    if not start_timestamp or not end_timestamp then
+        mp.osd_message("Need start+end to add clip", 2)
+        return
+    end
+    if end_timestamp <= start_timestamp then
+        mp.osd_message("End must be after start", 2)
+        return
+    end
+    table.insert(clips, {s = start_timestamp, e = end_timestamp})
+    local idx = #clips
+    mp.commandv("script-message", "add_chapter", tostring(start_timestamp), "Clip " .. idx .. " start")
+    mp.commandv("script-message", "add_chapter", tostring(end_timestamp), "Clip " .. idx .. " end")
+    start_timestamp = nil
+    end_timestamp = nil
+    mp.osd_message(string.format("Clip %d added (%d total)", idx, #clips), 2)
+end
+
+function remove_last_clip()
+    if #clips == 0 then
+        mp.osd_message("No clips to remove", 2)
+        return
+    end
+    table.remove(clips)
+    mp.osd_message(string.format("Last clip removed (%d left)", #clips), 2)
+end
+
+function clear_clips()
+    clips = {}
+    start_timestamp = nil
+    end_timestamp = nil
+    mp.osd_message("Clips cleared", 2)
+end
+
+-- Committed clips plus the in-progress start/end pair, used as the segment
+-- list for export. The pending pair only joins when clips[] is empty (legacy
+-- single, possibly open-ended clip) or when it is itself a closed pair.
+local function get_effective_clips()
+    local list = {}
+    for _, c in ipairs(clips) do table.insert(list, c) end
+    if #list == 0 then
+        if start_timestamp or end_timestamp then
+            table.insert(list, {s = start_timestamp, e = end_timestamp})
+        end
+    elseif start_timestamp and end_timestamp and end_timestamp > start_timestamp then
+        table.insert(list, {s = start_timestamp, e = end_timestamp})
+    end
+    return list
+end
+
 function set_title()
     input.get({
         prompt = "Output title (empty to clear):",
@@ -240,10 +291,87 @@ function set_title()
     })
 end
 
--- win_cfg / mac_cfg: { opts = "ffmpeg codec args", suffix = "label" }
+-- Builds everything after "ffmpeg -y -hide_banner -stats " through the output
+-- path. q is the quote char ('"' Windows, "'" macOS) used around filter_complex
+-- and -map bracket labels — Windows batch and bash both parse those directly
+-- otherwise. -i/output paths are always wrapped in literal double quotes since
+-- both shells accept that.
+function build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, is_mixing, selected_audio_idx, q)
+    local effective_clips = get_effective_clips()
+    local has_audio = is_mixing or selected_audio_idx ~= nil
+
+    if #effective_clips <= 1 then
+        local clip = effective_clips[1] or {}
+        local pre = clip.s and string.format("-ss %.3f", clip.s) or ""
+        local post = ""
+        if clip.e then
+            local duration = nil
+            if clip.s and clip.e > clip.s then duration = clip.e - clip.s
+            elseif not clip.s then duration = clip.e end
+            if duration then post = string.format("-t %.3f", duration) end
+        end
+
+        local filter_arg, map_arg = "", ""
+        if is_mixing then
+            filter_arg = string.format(" -filter_complex %s[0:a:0][0:a:1]amix=inputs=2[a]%s", q, q)
+            map_arg = string.format(" -map 0:v:0 -map %s[a]%s", q, q)
+        elseif selected_audio_idx then
+            map_arg = string.format(" -map 0:v:0 -map 0:a:%d", selected_audio_idx)
+        else
+            map_arg = " -map 0:v:0 -an"
+        end
+
+        local vf_flag = vf_chain ~= "" and string.format(" -vf %s%s%s", q, vf_chain, q) or ""
+
+        return string.format('%s -i "%s" %s%s%s%s %s "%s"',
+            pre, clean_input, post, filter_arg, map_arg, vf_flag, codec_opts, clean_output)
+    end
+
+    -- Multi-clip: reopen the same input once per clip with its own -ss/-t,
+    -- then concat the trimmed segments into one output.
+    local inputs_str, concat_inputs, pre_filters = "", "", ""
+    for i, clip in ipairs(effective_clips) do
+        local idx = i - 1
+        local duration = clip.e - clip.s
+        inputs_str = inputs_str .. string.format(' -ss %.3f -t %.3f -i "%s"', clip.s, duration, clean_input)
+        if is_mixing then
+            local label = "a" .. idx
+            pre_filters = pre_filters .. string.format("[%d:a:0][%d:a:1]amix=inputs=2[%s];", idx, idx, label)
+            concat_inputs = concat_inputs .. string.format("[%d:v:0][%s]", idx, label)
+        elseif selected_audio_idx then
+            concat_inputs = concat_inputs .. string.format("[%d:v:0][%d:a:%d]", idx, idx, selected_audio_idx)
+        else
+            concat_inputs = concat_inputs .. string.format("[%d:v:0]", idx)
+        end
+    end
+
+    local n = #effective_clips
+    local concat_filter = has_audio
+        and string.format("%sconcat=n=%d:v=1:a=1[ccv][cca]", concat_inputs, n)
+        or string.format("%sconcat=n=%d:v=1:a=0[ccv]", concat_inputs, n)
+
+    local outv_label = "ccv"
+    local vf_stage = ""
+    if vf_chain ~= "" then
+        vf_stage = ";[ccv]" .. vf_chain .. "[outv]"
+        outv_label = "outv"
+    end
+
+    local full_filter = pre_filters .. concat_filter .. vf_stage
+    local map_arg = string.format(" -map %s[%s]%s", q, outv_label, q)
+    if has_audio then
+        map_arg = map_arg .. string.format(" -map %s[cca]%s", q, q)
+    end
+
+    return string.format('%s -filter_complex %s%s%s%s %s "%s"',
+        inputs_str, q, full_filter, q, map_arg, codec_opts, clean_output)
+end
+
+-- win_cfg / mac_cfg: { vf = "filter chain, no -vf flag", codec = "ffmpeg codec args", suffix = "label" }
 function create_job(win_cfg, mac_cfg)
     local cfg = is_windows and win_cfg or mac_cfg
-    local codec_opts = cfg.opts
+    local codec_opts = cfg.codec
+    local vf_chain = cfg.vf or ""
     local suffix = cfg.suffix
 
     local input_path = mp.get_property("path")
@@ -277,28 +405,10 @@ function create_job(win_cfg, mac_cfg)
     end
     local output_file = utils.join_path(desktop_path, unique_name)
 
-    local pre_input_args = ""
-    if start_timestamp then
-        pre_input_args = string.format("-ss %.3f", start_timestamp)
-    end
-
-    local post_input_args = ""
-    if end_timestamp then
-        local duration = nil
-        if start_timestamp and end_timestamp > start_timestamp then
-            duration = end_timestamp - start_timestamp
-        elseif not start_timestamp then
-            duration = end_timestamp
-        end
-        if duration then
-            post_input_args = string.format("-t %.3f", duration)
-        end
-    end
-
     local current_lavfi = mp.get_property("lavfi-complex", "")
     local is_mixing = current_lavfi:find("amix") ~= nil
 
-    local selected_audio_map = nil
+    local selected_audio_idx = nil
     if not is_mixing then
         local tracks_count = mp.get_property_number("track-list/count", 0)
         local a_idx = 0
@@ -306,7 +416,7 @@ function create_job(win_cfg, mac_cfg)
             local track_type = mp.get_property(string.format("track-list/%d/type", i))
             if track_type == "audio" then
                 if mp.get_property(string.format("track-list/%d/selected", i)) == "yes" then
-                    selected_audio_map = "0:a:" .. a_idx
+                    selected_audio_idx = a_idx
                     break
                 end
                 a_idx = a_idx + 1
@@ -321,19 +431,7 @@ function create_job(win_cfg, mac_cfg)
     if is_windows then
         local clean_input  = input_path:gsub("/", "\\")
         local clean_output = output_file:gsub("/", "\\")
-
-        local filter_arg = ""
-        local map_arg = ""
-        if is_mixing then
-            filter_arg = ' -filter_complex "[0:a:0][0:a:1]amix=inputs=2[a]"'
-            map_arg    = ' -map 0:v:0 -map "[a]"'
-        elseif selected_audio_map then
-            map_arg = string.format(" -map 0:v:0 -map %s", selected_audio_map)
-        else
-            map_arg = " -map 0:v:0 -an"
-        end
-
-        local post_all = post_input_args .. filter_arg .. map_arg .. " " .. codec_opts
+        local ffmpeg_args = build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, is_mixing, selected_audio_idx, '"')
 
         local batch =
             "@echo off\r\n" ..
@@ -345,7 +443,7 @@ function create_job(win_cfg, mac_cfg)
             "echo.\r\n" ..
             "timeout /t 1 >nul\r\n" ..
             "echo Starting Conversion...\r\n" ..
-            'ffmpeg -y -hide_banner -stats ' .. pre_input_args .. ' -i "' .. clean_input .. '" ' .. post_all .. ' "' .. clean_output .. '"\r\n' ..
+            'ffmpeg -y -hide_banner -stats ' .. ffmpeg_args .. '\r\n' ..
             "if %errorlevel% neq 0 (\r\n" ..
             "    echo ERROR: Conversion failed!\r\n" ..
             "    pause\r\n" ..
@@ -374,17 +472,7 @@ function create_job(win_cfg, mac_cfg)
         -- macOS: shell script opened in Terminal.app via osascript
         local clean_input  = input_path:gsub('"', '\\"')
         local clean_output = output_file:gsub('"', '\\"')
-
-        local filter_arg = ""
-        local map_arg = ""
-        if is_mixing then
-            filter_arg = "-filter_complex '[0:a:0][0:a:1]amix=inputs=2[a]'"
-            map_arg    = "-map 0:v:0 -map '[a]'"
-        elseif selected_audio_map then
-            map_arg = string.format("-map 0:v:0 -map %s", selected_audio_map)
-        else
-            map_arg = "-map 0:v:0 -an"
-        end
+        local ffmpeg_args = build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, is_mixing, selected_audio_idx, "'")
 
         local sh =
             "#!/bin/bash\n" ..
@@ -392,8 +480,7 @@ function create_job(win_cfg, mac_cfg)
             'echo "Output: ' .. clean_output .. '"\n' ..
             "echo ''\n" ..
             "sleep 1\n" ..
-            'ffmpeg -y -hide_banner -stats ' .. pre_input_args .. ' -i "' .. clean_input .. '" ' ..
-                post_input_args .. " " .. filter_arg .. " " .. map_arg .. " " .. codec_opts .. ' "' .. clean_output .. '"\n' ..
+            'ffmpeg -y -hide_banner -stats ' .. ffmpeg_args .. '\n' ..
             "if [ $? -ne 0 ]; then\n" ..
             "    echo ''\n" ..
             "    echo 'ERROR: Conversion failed!'\n" ..
@@ -426,11 +513,11 @@ end
 function convert_original()
     create_job(
         {
-            opts   = "-c:v av1_nvenc -preset p7 -tune hq -multipass fullres -rc constqp -cq 25 -pix_fmt p010le -c:a aac -b:a 320k",
+            codec  = "-c:v av1_nvenc -preset p7 -tune hq -multipass fullres -rc constqp -cq 25 -pix_fmt p010le -c:a aac -b:a 320k",
             suffix = "AV1"
         },
         {
-            opts   = "-c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -pix_fmt yuv420p -c:a aac -b:a 320k",
+            codec  = "-c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -pix_fmt yuv420p -c:a aac -b:a 320k",
             suffix = "HEVC"
         }
     )
@@ -439,11 +526,13 @@ end
 function convert_hd()
     create_job(
         {
-            opts   = '-c:v h264_nvenc -preset p7 -rc constqp -qp 20 -vf "fps=60,scale=-2:720" -pix_fmt yuv420p -c:a aac -ac 2 -b:a 320k',
+            vf     = "fps=60,scale=-2:720",
+            codec  = "-c:v h264_nvenc -preset p7 -rc constqp -qp 20 -pix_fmt yuv420p -c:a aac -ac 2 -b:a 320k",
             suffix = "720p_AVC"
         },
         {
-            opts   = "-c:v h264_videotoolbox -q:v 60 -vf 'fps=60,scale=-2:720' -pix_fmt yuv420p -c:a aac -ac 2 -b:a 320k",
+            vf     = "fps=60,scale=-2:720",
+            codec  = "-c:v h264_videotoolbox -q:v 60 -pix_fmt yuv420p -c:a aac -ac 2 -b:a 320k",
             suffix = "720p"
         }
     )
@@ -452,11 +541,13 @@ end
 function convert_tiktok()
     create_job(
         {
-            opts   = '-c:v h264_nvenc -preset p7 -rc constqp -qp 23 -vf "crop=ih*(9/16):ih,scale=720:1280,setsar=1,fps=60" -pix_fmt yuv420p -c:a aac -b:a 320k',
+            vf     = "crop=ih*(9/16):ih,scale=720:1280,setsar=1,fps=60",
+            codec  = "-c:v h264_nvenc -preset p7 -rc constqp -qp 23 -pix_fmt yuv420p -c:a aac -b:a 320k",
             suffix = "TikTok"
         },
         {
-            opts   = "-c:v h264_videotoolbox -q:v 60 -vf 'crop=ih*(9/16):ih,scale=720:1280,setsar=1,fps=60' -pix_fmt yuv420p -c:a aac -b:a 320k",
+            vf     = "crop=ih*(9/16):ih,scale=720:1280,setsar=1,fps=60",
+            codec  = "-c:v h264_videotoolbox -q:v 60 -pix_fmt yuv420p -c:a aac -b:a 320k",
             suffix = "TikTok"
         }
     )
@@ -615,6 +706,9 @@ end
 
 mp.register_script_message("crop-set-start", set_start)
 mp.register_script_message("crop-set-end", set_end)
+mp.register_script_message("crop-add-clip", add_clip)
+mp.register_script_message("crop-remove-last-clip", remove_last_clip)
+mp.register_script_message("crop-clear-clips", clear_clips)
 mp.register_script_message("crop-set-title", set_title)
 mp.register_script_message("crop-convert", convert_original)
 mp.register_script_message("crop-convert-hd", convert_hd)
