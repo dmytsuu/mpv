@@ -399,7 +399,7 @@ function create_job(win_cfg, mac_cfg)
     local has_fixed = (custom_title and custom_title ~= "") or #tag_list > 0
     local unique_name
     if has_fixed then
-        unique_name = string.format("%s.%s", name, ext)
+        unique_name = string.format("%s_%d.%s", name, os.time(), ext)
     else
         unique_name = string.format("%s_%s_%d.%s", name, suffix, os.time(), ext)
     end
