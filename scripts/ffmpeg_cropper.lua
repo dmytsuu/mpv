@@ -296,7 +296,7 @@ end
 -- and -map bracket labels — Windows batch and bash both parse those directly
 -- otherwise. -i/output paths are always wrapped in literal double quotes since
 -- both shells accept that.
-function build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, is_mixing, selected_audio_idx, q)
+function build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, af_chain, is_mixing, selected_audio_idx, q)
     local effective_clips = get_effective_clips()
     local has_audio = is_mixing or selected_audio_idx ~= nil
 
@@ -313,10 +313,19 @@ function build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, is_m
 
         local filter_arg, map_arg = "", ""
         if is_mixing then
-            filter_arg = string.format(" -filter_complex %s[0:a:0][0:a:1]amix=inputs=2[a]%s", q, q)
-            map_arg = string.format(" -map 0:v:0 -map %s[a]%s", q, q)
+            local graph = "[0:a:0][0:a:1]amix=inputs=2[a]"
+            local a_label = "a"
+            if af_chain ~= "" then
+                graph = graph .. ";[a]" .. af_chain .. "[aout]"
+                a_label = "aout"
+            end
+            filter_arg = string.format(" -filter_complex %s%s%s", q, graph, q)
+            map_arg = string.format(" -map 0:v:0 -map %s[%s]%s", q, a_label, q)
         elseif selected_audio_idx then
             map_arg = string.format(" -map 0:v:0 -map 0:a:%d", selected_audio_idx)
+            if af_chain ~= "" then
+                map_arg = map_arg .. string.format(" -af %s%s%s", q, af_chain, q)
+            end
         else
             map_arg = " -map 0:v:0 -an"
         end
@@ -357,21 +366,30 @@ function build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, is_m
         outv_label = "outv"
     end
 
-    local full_filter = pre_filters .. concat_filter .. vf_stage
+    local outa_label = "cca"
+    local af_stage = ""
+    if has_audio and af_chain ~= "" then
+        af_stage = ";[cca]" .. af_chain .. "[outa]"
+        outa_label = "outa"
+    end
+
+    local full_filter = pre_filters .. concat_filter .. vf_stage .. af_stage
     local map_arg = string.format(" -map %s[%s]%s", q, outv_label, q)
     if has_audio then
-        map_arg = map_arg .. string.format(" -map %s[cca]%s", q, q)
+        map_arg = map_arg .. string.format(" -map %s[%s]%s", q, outa_label, q)
     end
 
     return string.format('%s -filter_complex %s%s%s%s %s "%s"',
         inputs_str, q, full_filter, q, map_arg, codec_opts, clean_output)
 end
 
--- win_cfg / mac_cfg: { vf = "filter chain, no -vf flag", codec = "ffmpeg codec args", suffix = "label" }
+-- win_cfg / mac_cfg: { vf = "filter chain, no -vf flag", af = "audio filter chain, no -af flag",
+-- codec = "ffmpeg codec args", suffix = "label", ext = "output extension (default mp4)" }
 function create_job(win_cfg, mac_cfg)
     local cfg = is_windows and win_cfg or mac_cfg
     local codec_opts = cfg.codec
     local vf_chain = cfg.vf or ""
+    local af_chain = cfg.af or ""
     local suffix = cfg.suffix
 
     local input_path = mp.get_property("path")
@@ -389,7 +407,7 @@ function create_job(win_cfg, mac_cfg)
         base_name = filename:match("(.+)%.[^%.]+$") or filename
     end
 
-    local ext = "mp4"
+    local ext = cfg.ext or "mp4"
     local tag_list = {}
     for tag, v in pairs(meta_state.tags) do
         if v then table.insert(tag_list, tag) end
@@ -431,7 +449,7 @@ function create_job(win_cfg, mac_cfg)
     if is_windows then
         local clean_input  = input_path:gsub("/", "\\")
         local clean_output = output_file:gsub("/", "\\")
-        local ffmpeg_args = build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, is_mixing, selected_audio_idx, '"')
+        local ffmpeg_args = build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, af_chain, is_mixing, selected_audio_idx, '"')
 
         local batch =
             "@echo off\r\n" ..
@@ -472,7 +490,7 @@ function create_job(win_cfg, mac_cfg)
         -- macOS: shell script opened in Terminal.app via osascript
         local clean_input  = input_path:gsub('"', '\\"')
         local clean_output = output_file:gsub('"', '\\"')
-        local ffmpeg_args = build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, is_mixing, selected_audio_idx, "'")
+        local ffmpeg_args = build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, af_chain, is_mixing, selected_audio_idx, "'")
 
         local sh =
             "#!/bin/bash\n" ..
@@ -549,6 +567,52 @@ function convert_tiktok()
             vf     = "crop=ih*(9/16):ih,scale=720:1280,setsar=1,fps=60",
             codec  = "-c:v h264_videotoolbox -q:v 60 -pix_fmt yuv420p -c:a aac -b:a 320k",
             suffix = "TikTok"
+        }
+    )
+end
+
+-- Same container/codec as source, audio loudness-normalized (EBU R128).
+-- Single clip: video stream copied untouched. Multi-clip/concat can't stream-copy
+-- (video passes through the concat filter), so it re-encodes with an encoder
+-- matching the source codec.
+function convert_normalized()
+    local filename = mp.get_property("filename") or ""
+    local src_ext = filename:match("%.([^%.]+)$")
+    src_ext = src_ext and src_ext:lower() or "mp4"
+
+    local audio_codec = src_ext == "webm"
+        and "-c:a libopus -b:a 320k -ar 48000"
+        or  "-c:a aac -b:a 320k -ar 48000"
+    local loudnorm = "loudnorm=I=-16:TP=-1.5:LRA=11"
+
+    local video_codec_win = "-c:v copy"
+    local video_codec_mac = "-c:v copy"
+    if #get_effective_clips() > 1 then
+        local vfmt = mp.get_property("video-format") or ""
+        if vfmt == "hevc" then
+            video_codec_win = "-c:v hevc_nvenc -preset p7 -rc constqp -qp 22 -pix_fmt yuv420p"
+            video_codec_mac = "-c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -pix_fmt yuv420p"
+        elseif vfmt == "av1" then
+            video_codec_win = "-c:v av1_nvenc -preset p7 -rc constqp -cq 25 -pix_fmt p010le"
+            video_codec_mac = "-c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -pix_fmt yuv420p"
+        else
+            video_codec_win = "-c:v h264_nvenc -preset p7 -rc constqp -qp 20 -pix_fmt yuv420p"
+            video_codec_mac = "-c:v h264_videotoolbox -q:v 60 -pix_fmt yuv420p"
+        end
+    end
+
+    create_job(
+        {
+            af     = loudnorm,
+            codec  = video_codec_win .. " " .. audio_codec,
+            suffix = "NORM",
+            ext    = src_ext
+        },
+        {
+            af     = loudnorm,
+            codec  = video_codec_mac .. " " .. audio_codec,
+            suffix = "NORM",
+            ext    = src_ext
         }
     )
 end
@@ -714,6 +778,7 @@ mp.register_script_message("crop-convert", convert_original)
 mp.register_script_message("crop-convert-hd", convert_hd)
 mp.register_script_message("crop-convert-tiktok", convert_tiktok)
 mp.register_script_message("crop-convert-mp3", convert_mp3)
+mp.register_script_message("crop-convert-norm", convert_normalized)
 mp.register_script_message("crop-meta-edit", edit_metadata)
 
 -- === WEB VOD DOWNLOAD ===
