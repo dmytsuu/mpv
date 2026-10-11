@@ -281,7 +281,7 @@ function set_title()
         default_text = custom_title or "",
         submit = function(text)
             if text and text ~= "" then
-                custom_title = text:gsub('[\\/:*?"<>|&]', '_')
+                custom_title = text:gsub('[\\/:*?"<>|&%%]', '_')
                 mp.osd_message("Title: " .. custom_title, 3)
             else
                 custom_title = nil
@@ -289,6 +289,12 @@ function set_title()
             end
         end,
     })
+end
+
+-- cmd expands %VAR% even inside quotes, so a literal % (e.g. "100%" in a title
+-- or %20 in a URL) must be doubled before it goes into a .bat file.
+local function bat_esc(s)
+    return (s:gsub("%%", "%%%%"))
 end
 
 -- Builds everything after "ffmpeg -y -hide_banner -stats " through the output
@@ -447,8 +453,8 @@ function create_job(win_cfg, mac_cfg)
     custom_title = nil
 
     if is_windows then
-        local clean_input  = input_path:gsub("/", "\\")
-        local clean_output = output_file:gsub("/", "\\")
+        local clean_input  = bat_esc(input_path:gsub("/", "\\"))
+        local clean_output = bat_esc(output_file:gsub("/", "\\"))
         local ffmpeg_args = build_ffmpeg_args(clean_input, clean_output, codec_opts, vf_chain, af_chain, is_mixing, selected_audio_idx, '"')
 
         local batch =
@@ -466,7 +472,7 @@ function create_job(win_cfg, mac_cfg)
             "    echo ERROR: Conversion failed!\r\n" ..
             "    pause\r\n" ..
             ") else (\r\n" ..
-            '    echo SUCCESS: Saved as "' .. unique_name .. '"\r\n' ..
+            '    echo SUCCESS: Saved as "' .. bat_esc(unique_name) .. '"\r\n' ..
             "    timeout /t 5\r\n" ..
             ")\r\n" ..
             'del "%~f0" & exit\r\n'
@@ -690,8 +696,8 @@ function convert_mp3()
     custom_title = nil
 
     if is_windows then
-        local clean_input  = input_path:gsub("/", "\\")
-        local clean_output = output_file:gsub("/", "\\")
+        local clean_input  = bat_esc(input_path:gsub("/", "\\"))
+        local clean_output = bat_esc(output_file:gsub("/", "\\"))
 
         local batch =
             "@echo off\r\n" ..
@@ -708,7 +714,7 @@ function convert_mp3()
             "    echo ERROR: Conversion failed!\r\n" ..
             "    pause\r\n" ..
             ") else (\r\n" ..
-            '    echo SUCCESS: Saved as "' .. unique_name .. '"\r\n' ..
+            '    echo SUCCESS: Saved as "' .. bat_esc(unique_name) .. '"\r\n' ..
             "    timeout /t 5\r\n" ..
             ")\r\n" ..
             'del "%~f0" & exit\r\n'
@@ -810,7 +816,7 @@ function download_web_720p()
         title = custom_title
     else
         title = mp.get_property("media-title") or "web_clip"
-        title = title:gsub('[\\/:*?"<>|&]', '_')
+        title = title:gsub('[\\/:*?"<>|&%%]', '_')
     end
     local filename
     if custom_title and custom_title ~= "" then
@@ -823,19 +829,22 @@ function download_web_720p()
 
     if is_windows then
         local clean_output = output_file:gsub("/", "\\")
+        -- yt-dlp -o is itself a %(field)s template, so % needs doubling twice
+        local ytdl_output  = bat_esc(bat_esc(clean_output))
+        clean_output = bat_esc(clean_output)
 
         local batch =
             "@echo off\r\n" ..
             "chcp 65001 >nul\r\n" ..
             "title yt-dlp Download (720p)\r\n" ..
             "echo.\r\n" ..
-            'echo Video:  "' .. title .. '"\r\n' ..
+            'echo Video:  "' .. bat_esc(title) .. '"\r\n' ..
             "echo Range:  " .. duration_str .. "\r\n" ..
             'echo Output: "' .. clean_output .. '"\r\n' ..
             "echo.\r\n" ..
             "echo Starting Download...\r\n" ..
             "echo.\r\n" ..
-            'yt-dlp -f "bestvideo[height<=720]+bestaudio/best[height<=720]/best" --merge-output-format mp4 --download-sections "' .. section_arg .. '" --force-keyframes-at-cuts -o "' .. clean_output .. '" "' .. input_path .. '"\r\n' ..
+            'yt-dlp -f "bestvideo[height<=720]+bestaudio/best[height<=720]/best" --merge-output-format mp4 --download-sections "' .. section_arg .. '" --force-keyframes-at-cuts -o "' .. ytdl_output .. '" "' .. bat_esc(input_path) .. '"\r\n' ..
             "if %errorlevel% neq 0 (\r\n" ..
             "    echo [ERROR] Download failed! Check if yt-dlp/ffmpeg is in your PATH.\r\n" ..
             "    pause\r\n" ..
@@ -851,7 +860,6 @@ function download_web_720p()
             mp.osd_message("Error: Write permission denied", 3)
             return
         end
-        file:write(string.char(0xEF, 0xBB, 0xBF))
         file:write(batch)
         file:close()
 
