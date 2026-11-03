@@ -113,6 +113,10 @@ Ctrl+m script-binding toggle_mix
 
 Зберігає гучність між сесіями (`volume_state.dat`, в `.gitignore`).
 
+### `thumbfast.lua` — прев'ю на таймлайні
+
+[thumbfast](https://github.com/po5/thumbfast) генерує кадри для прев'ю при наведенні на таймлайн uosc. Для цього запускає окремий процес `mpv` (береться з PATH). Налаштування в `script-opts/thumbfast.conf`: прев'ю також для мережевих стрімів (`network=yes`), апаратне декодування, розмір до 360px.
+
 ## Інше
 
 - `shaders/` — FSRCNNX x2, KrigBilateral, SSimDownscaler. Лежать у репо, але в `mpv.conf` не підключені.
