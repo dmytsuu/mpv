@@ -2,6 +2,13 @@
 local utils = require 'mp.utils'
 local msg = require 'mp.msg'
 local input = require 'mp.input'
+local options = require 'mp.options'
+
+-- Override in script-opts/ffmpeg_cropper.conf
+local opts = {
+    encoder = "auto", -- Windows hardware encoder: auto, nvenc (NVIDIA) or amf (AMD)
+}
+options.read_options(opts, "ffmpeg_cropper")
 
 -- === PLATFORM ===
 local platform = mp.get_property("platform") or ""
@@ -15,6 +22,41 @@ if is_windows then
     desktop_path = utils.file_info(onedrive) and onedrive or utils.join_path(home, "Desktop")
 else
     desktop_path = utils.join_path(home, "Desktop")
+end
+
+-- === WINDOWS HARDWARE ENCODERS ===
+local WIN_ENCODERS = {
+    nvenc = {
+        av1     = "-c:v av1_nvenc -preset p7 -tune hq -multipass fullres -rc constqp -cq 25 -pix_fmt p010le",
+        av1_src = "-c:v av1_nvenc -preset p7 -rc constqp -cq 25 -pix_fmt p010le",
+        hevc    = "-c:v hevc_nvenc -preset p7 -rc constqp -qp 22 -pix_fmt yuv420p",
+        h264    = "-c:v h264_nvenc -preset p7 -rc constqp -qp %d -pix_fmt yuv420p",
+    },
+    -- AMF ignores -qp, it needs per-frame-type values. AV1 QP scale is 0-255.
+    amf = {
+        av1     = "-c:v av1_amf -quality high_quality -rc cqp -qp_i 100 -qp_p 100 -qp_b 100 -pix_fmt p010le",
+        av1_src = "-c:v av1_amf -quality high_quality -rc cqp -qp_i 100 -qp_p 100 -qp_b 100 -pix_fmt p010le",
+        hevc    = "-c:v hevc_amf -quality quality -rc cqp -qp_i 22 -qp_p 22 -pix_fmt yuv420p",
+        h264    = "-c:v h264_amf -quality quality -rc cqp -qp_i %d -qp_p %d -qp_b %d -pix_fmt yuv420p",
+    },
+}
+
+-- The encoder runtime DLLs ship with the GPU drivers. NVIDIA wins when both
+-- exist (e.g. GeForce card + Ryzen integrated graphics).
+local function detect_win_encoder()
+    if WIN_ENCODERS[opts.encoder] then return opts.encoder end
+    local sys32 = (os.getenv("SystemRoot") or "C:\\Windows") .. "\\System32\\"
+    if utils.file_info(sys32 .. "nvEncodeAPI64.dll") then return "nvenc" end
+    if utils.file_info(sys32 .. "amfrt64.dll") then return "amf" end
+    return "nvenc"
+end
+
+local win_encoder = is_windows and detect_win_encoder() or "nvenc"
+msg.verbose("Windows encoder: " .. win_encoder)
+
+local function win_codec(kind, qp)
+    local args = WIN_ENCODERS[win_encoder][kind]
+    return qp and (args:gsub("%%d", tostring(qp))) or args
 end
 
 -- State
@@ -537,7 +579,7 @@ end
 function convert_original()
     create_job(
         {
-            codec  = "-c:v av1_nvenc -preset p7 -tune hq -multipass fullres -rc constqp -cq 25 -pix_fmt p010le -c:a aac -b:a 320k",
+            codec  = win_codec("av1") .. " -c:a aac -b:a 320k",
             suffix = "AV1"
         },
         {
@@ -551,7 +593,7 @@ function convert_hd()
     create_job(
         {
             vf     = "fps=60,scale=-2:720",
-            codec  = "-c:v h264_nvenc -preset p7 -rc constqp -qp 20 -pix_fmt yuv420p -c:a aac -ac 2 -b:a 320k",
+            codec  = win_codec("h264", 20) .. " -c:a aac -ac 2 -b:a 320k",
             suffix = "720p_AVC"
         },
         {
@@ -566,7 +608,7 @@ function convert_tiktok()
     create_job(
         {
             vf     = "crop=ih*(9/16):ih,scale=720:1280,setsar=1,fps=60",
-            codec  = "-c:v h264_nvenc -preset p7 -rc constqp -qp 23 -pix_fmt yuv420p -c:a aac -b:a 320k",
+            codec  = win_codec("h264", 23) .. " -c:a aac -b:a 320k",
             suffix = "TikTok"
         },
         {
@@ -596,13 +638,13 @@ function convert_normalized()
     if #get_effective_clips() > 1 then
         local vfmt = mp.get_property("video-format") or ""
         if vfmt == "hevc" then
-            video_codec_win = "-c:v hevc_nvenc -preset p7 -rc constqp -qp 22 -pix_fmt yuv420p"
+            video_codec_win = win_codec("hevc")
             video_codec_mac = "-c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -pix_fmt yuv420p"
         elseif vfmt == "av1" then
-            video_codec_win = "-c:v av1_nvenc -preset p7 -rc constqp -cq 25 -pix_fmt p010le"
+            video_codec_win = win_codec("av1_src")
             video_codec_mac = "-c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -pix_fmt yuv420p"
         else
-            video_codec_win = "-c:v h264_nvenc -preset p7 -rc constqp -qp 20 -pix_fmt yuv420p"
+            video_codec_win = win_codec("h264", 20)
             video_codec_mac = "-c:v h264_videotoolbox -q:v 60 -pix_fmt yuv420p"
         end
     end

@@ -17,7 +17,7 @@
 
 - **ffmpeg** — експорт кліпів, вбудовування глав
 - **yt-dlp** — відтворення та скачування з YouTube/TikTok
-- **NVIDIA GPU** (Windows) — пресети використовують `h264_nvenc` / `hevc_nvenc` / `av1_nvenc`. На macOS — `videotoolbox`.
+- **NVIDIA або AMD GPU** (Windows) — пресети використовують NVENC (`*_nvenc`) або AMF (`*_amf`), вибір автоматичний за драйвером. Якщо є обидва — NVENC. Примусово: `encoder=nvenc` або `encoder=amf` у `script-opts/ffmpeg_cropper.conf`. На macOS — `videotoolbox`.
 
 ## Відтворення (`mpv.conf`)
 
@@ -60,8 +60,8 @@
 
 | Пресет | Відео | Аудіо |
 |---|---|---|
-| QHD (AV1) | `av1_nvenc` CQ 25, 10-bit | AAC 320k |
-| HD (AVC) | 720p, 60 fps, `h264_nvenc` QP 20 | AAC 320k, стерео |
+| QHD (AV1) | `av1_nvenc` CQ 25 / `av1_amf` QP 100, 10-bit | AAC 320k |
+| HD (AVC) | 720p, 60 fps, `h264_nvenc` / `h264_amf` QP 20 | AAC 320k, стерео |
 | TikTok | crop 9:16 → 720×1280, 60 fps, QP 23 | AAC 320k |
 | Source + Norm | copy (для мульти-кліпу — перекодування тим самим кодеком) | EBU R128 loudnorm (−16 LUFS), AAC/Opus |
 | MP3 | — | libmp3lame 320k |
